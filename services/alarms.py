@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import uuid4
 
 from services.alarm import Alarm, InvalidAlarmConfigError
 
@@ -7,113 +8,106 @@ ALARMS_DIR = "/etc/sunrise_alarm.d/alarms"
 
 
 class Alarms:
-    """Collection of alarm objects loaded from a directory of alarm files."""
+    """Manage alarms stored as key=value files in a directory."""
 
     def __init__(self, alarms_dir=ALARMS_DIR):
-        self.alarms_dir = Path(alarms_dir)
-        self._listeners = []
+        self._alarms_dir = Path(alarms_dir)
+        self._alarms = {}
         self._ensure_directory()
-        self.alarms = self._load()
-
-    def add_listener(self, callback):
-        """Register a callback for alarm collection changes."""
-        if callback not in self._listeners:
-            self._listeners.append(callback)
-
-    def remove_listener(self, callback):
-        """Remove a previously registered change callback."""
-        if callback in self._listeners:
-            self._listeners.remove(callback)
-
-    def _notify_listeners(self):
-        for callback in tuple(self._listeners):
-            callback()
+        self._load()
 
     def _ensure_directory(self):
-        print(f"Alarm directory {self.alarms_dir} does not exist. Attempting to create...")
-        self.alarms_dir.mkdir(parents=True, exist_ok=True)
-        if not self.alarms_dir.is_dir():
-            raise NotADirectoryError(f"Alarms path is not a directory: {self.alarms_dir}")
-        print(f"Created alarm directory {self.alarms_dir}")
+        if not self._alarms_dir.exists():
+            self._alarms_dir.mkdir(parents=True, exist_ok=True)
+
+        if not self._alarms_dir.is_dir():
+            raise NotADirectoryError(
+                f"Alarms path is not a directory: {self._alarms_dir}"
+            )
+        return
 
     def _load(self):
-        self._ensure_directory()
-
-        alarms = []
-        for path in sorted(self.alarms_dir.iterdir()):
+        alarms = {}
+        for path in sorted(self._alarms_dir.iterdir()):
             if not path.is_file():
                 continue
+
+            alarm_id = self._id_from_filename(path)
+            if alarm_id in alarms:
+                raise ValueError(
+                    f"Duplicate alarm ID {alarm_id!r} found in {path.name}"
+                )
+
             try:
-                alarm = Alarm(config_file=path)
-                alarm.add_change_listener(self._notify_listeners)
-                alarms.append(alarm)
+                values = self._parse_config(path)
+                alarm = Alarm(values, path, alarm_id)
             except InvalidAlarmConfigError as error:
                 print(error)
-        return alarms
+                continue
+            alarms[alarm_id] = alarm
+
+        self._alarms = alarms
+
+    @staticmethod
+    def _parse_config(path):
+        """Parse a key=value alarm file into a settings dictionary."""
+        values = {}
+        with path.open("r") as config:
+            for line in config:
+                line = line.split("#", 1)[0].strip()
+                if not line or "=" not in line:
+                    continue
+
+                key, value = line.split("=", 1)
+                key = key.strip().strip('"\'').lower()
+                value = value.strip().strip('"\'')
+                if key and value:
+                    values[key] = value
+        return values
+
+    @staticmethod
+    def _id_from_filename(path):
+        """Read the required ID from a ``name - id`` filename."""
+        stem = Path(path).stem
+        if " - " not in stem:
+            raise ValueError(f"Alarm filename is missing an ID: {Path(path).name}")
+        alarm_id = stem.rsplit(" - ", 1)[1].strip()
+        if not alarm_id:
+            raise ValueError(f"Alarm filename is missing an ID: {Path(path).name}")
+        return alarm_id
 
     def reload(self):
-        """Reload alarm files from the configured directory."""
-        for alarm in self.alarms:
-            alarm.remove_change_listener(self._notify_listeners)
-        self.alarms = self._load()
-        self._notify_listeners()
-        return self.alarms
-
-    def add(self, alarm):
-        """Persist and add a new Alarm object to this collection."""
-        if not isinstance(alarm, Alarm):
-            raise TypeError("alarm must be an Alarm instance")
-        if alarm.config_file is None or alarm.config_file.parent != self.alarms_dir:
-            alarm.config_file = self.alarms_dir / (
-                f"{alarm._safe_name(alarm.get('Name'))} - {alarm.alarm_id}"
-            )
-        while alarm.config_file.exists():
-            from uuid import uuid4
-
-            alarm.alarm_id = uuid4().hex
-            alarm.config_file = self.alarms_dir / (
-                f"{alarm._safe_name(alarm.get('Name'))} - {alarm.alarm_id}"
-            )
-        alarm.save()
-        alarm.add_change_listener(self._notify_listeners)
-        self.alarms.append(alarm)
-        self._notify_listeners()
-        return alarm
+        """Reload alarms from disk and return them keyed by ID."""
+        self._load()
+        return self._alarms
 
     def create(self, values):
-        """Create, persist, and return an alarm from a settings mapping."""
-        alarm = Alarm(values=values)
-        return self.add(alarm)
+        """Create, save, and add a new alarm from a settings mapping."""
+        if not isinstance(values, dict):
+            raise TypeError("values must be a dictionary of alarm settings")
+
+        alarm_name = values["name"]
+        alarm_id = uuid4().hex
+        while alarm_id in self._alarms.keys():
+            alarm_id = uuid4().hex
+        config_file = self._alarms_dir / f"{alarm_name} - {alarm_id}"
+
+        alarm = Alarm(values, config_file, alarm_id)
+        self._alarms[alarm_id] = alarm
+        return alarm
 
     def delete(self, alarm_id):
-        """Delete an alarm by its unique ID and remove its config file.
+        """Delete an alarm and its file; return ``None`` if its ID is unknown."""
+        alarm = self._alarms.get(alarm_id)
+        if alarm is None:
+            return None
 
-        Returns the deleted Alarm, or ``None`` if no alarm has that ID.
-        If removing the config file fails, the alarm remains in the collection.
-        """
-        for index, alarm in enumerate(self.alarms):
-            if alarm.alarm_id != alarm_id:
-                continue
+        alarm.delete()
+        del self._alarms[alarm_id]
+        return alarm
 
-            if alarm.config_file is not None:
-                try:
-                    alarm.config_file.unlink(missing_ok=True)
-                except OSError as error:
-                    raise OSError(
-                        f"Unable to delete alarm config {alarm.config_file}: {error}"
-                    ) from error
-
-            deleted = self.alarms.pop(index)
-            deleted.remove_change_listener(self._notify_listeners)
-            self._notify_listeners()
-            return deleted
-        return None
-
-    def __iter__(self):
-        return iter(self.alarms)
-
-    def __len__(self):
-        return len(self.alarms)
-
-    def __getitem__(self, index):
-        return self.alarms[index]
+    def getalarms(self):
+        return self._alarms.copy()
+    
+    def getalarm(self, alarm_id):
+        return self._alarms[alarm_id]

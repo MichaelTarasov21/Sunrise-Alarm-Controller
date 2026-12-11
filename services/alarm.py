@@ -1,8 +1,6 @@
-from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import re
-from uuid import uuid4
 
 
 class InvalidAlarmConfigError(ValueError):
@@ -10,48 +8,31 @@ class InvalidAlarmConfigError(ValueError):
 
 
 class Alarm:
-    """One alarm's settings, loaded from a file or an in-memory mapping."""
+    """One alarm's settings and the file where they are persisted."""
 
-    def __init__(self, config_file=None, values=None):
-        if isinstance(config_file, Mapping):
-            if values is not None:
-                raise TypeError("Pass either a mapping or values=, not both")
+    def __init__(self, values, config_file, alarm_id):
+        if not isinstance(values, dict):
+            raise TypeError("values must be a dictionary of alarm settings")
+        if not alarm_id:
+            raise ValueError("alarm_id is required")
 
-        self.config_file = Path(config_file) if config_file is not None else None
-        self._values = dict(values) if values is not None else {}
-        self._change_listeners = []
-        self.alarm_id = uuid4().hex
+        self._alarm_id = str(alarm_id)
+        self._config_file = Path(config_file)
+        self._values = dict(values)
+
+        if not self._config_file.exists():
+            safe_filename = (
+                f"{self._safe_name(values.get('Name'))} - {self._alarm_id}"
+            )
+            if self._config_file.name != safe_filename:
+                raise InvalidAlarmConfigError(
+                    "Alarm Name contains characters that are unsafe for a filename"
+                )
+            else:
+                self.save()
+
         self.cron_schedule = []
-        if self.config_file is not None:
-            self.alarm_id = self._id_from_filename(self.config_file) or self.alarm_id
-            self._load()
         self._build_cron_schedule()
-
-    def _load(self):
-        """Load settings from the configured key=value file, if it exists."""
-        self._values = {}
-
-        if not self.config_file.exists():
-            return
-
-        with self.config_file.open("r") as config:
-            for line in config:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-
-                key, value = line.split("=", 1)
-                # Sample files use trailing comments after values.
-                value = value.split("#", 1)[0].strip().strip('"\'')
-                self._values[key.strip()] = value
-
-    @staticmethod
-    def _id_from_filename(path):
-        """Read the alarm identifier from the ``name - identifier`` filename."""
-        stem = path.stem
-        if " - " not in stem:
-            return None
-        return stem.rsplit(" - ", 1)[1] or None
 
     @staticmethod
     def _safe_name(name):
@@ -59,13 +40,16 @@ class Alarm:
         return re.sub(r'[\\/\0]+', "_", name) or "Alarm"
 
     def _invalid(self, reason):
-        source = self.config_file if self.config_file is not None else "alarm values"
+        source = self._config_file
         raise InvalidAlarmConfigError(f"Invalid alarm config {source}: {reason}")
 
     def _build_cron_schedule(self):
         """Validate schedule settings and build standard five-field cron entries."""
         values = {key.lower(): str(value).strip() for key, value in self._values.items()}
-        if values.get("audio", "").lower() == "false" and values.get("lights", "").lower() == "false":
+        if (
+            values.get("audio", "").lower() == "false"
+            and values.get("lights", "").lower() == "false"
+        ):
             self._invalid("Audio and Lights cannot both be false")
 
         raw_time = values.get("time")
@@ -150,65 +134,53 @@ class Alarm:
             )
 
     def save(self):
-        """Save settings to the configured file.
-
-        In-memory alarms have no destination file, so saving them raises
-        ``ValueError`` rather than silently discarding the operation.
-        """
-        if self.config_file is None:
-            raise ValueError("Cannot save an in-memory alarm without a config file")
+        """Write settings to the alarm's config file."""
         try:
-            self.config_file.parent.mkdir(parents=True, exist_ok=True)
-            target = self.config_file.parent / (
-                f"{self._safe_name(self.get('Name'))} - {self.alarm_id}"
+            self._config_file.parent.mkdir(parents=True, exist_ok=True)
+            target = self._config_file.parent / (
+                f"{self._safe_name(self.get('Name'))} - {self._alarm_id}"
             )
-            if target != self.config_file:
-                self.config_file.rename(target)
-                self.config_file = target
-            with self.config_file.open("w") as config:
+            if target != self._config_file:
+                if target.exists():
+                    raise FileExistsError(f"Alarm config already exists: {target}")
+                self._config_file.rename(target)
+                self._config_file = target
+            with self._config_file.open("w") as config:
                 for key, value in self._values.items():
                     config.write(f"{key}={value}\n")
         except OSError as error:
             raise OSError(
-                f"Unable to save alarm config {self.config_file}: {error}"
+                f"Unable to save alarm config {self._config_file}: {error}"
             ) from error
 
+    def delete(self):
+        """Remove this alarm's config file, if it exists."""
+        try:
+            self._config_file.unlink(missing_ok=True)
+        except OSError as error:
+            raise OSError(
+                f"Unable to delete alarm config {self._config_file}: {error}"
+            ) from error
+
+    def get_id(self):
+        """Return this alarm's unique identifier."""
+        return self._alarm_id
+
     def update(self, **kwargs):
-        """Update settings and persist them when this alarm is file-backed."""
+        """Update settings, rebuild the schedule, and save them."""
         previous_values = self._values.copy()
         previous_schedule = self.cron_schedule
         self._values.update(kwargs)
         try:
             self._build_cron_schedule()
-        except InvalidAlarmConfigError:
+            self.save()
+        except Exception:
             self._values = previous_values
             self.cron_schedule = previous_schedule
             raise
-        if self.config_file is not None:
-            self.save()
-        self._notify_change_listeners()
-
-    def add_change_listener(self, callback):
-        """Register a callback to run after this alarm is updated."""
-        if callback not in self._change_listeners:
-            self._change_listeners.append(callback)
-
-    def remove_change_listener(self, callback):
-        """Remove a previously registered update callback."""
-        if callback in self._change_listeners:
-            self._change_listeners.remove(callback)
-
-    def _notify_change_listeners(self):
-        for callback in tuple(self._change_listeners):
-            callback()
-
     def get(self, key, default=None):
         """Retrieve a setting."""
         return self._values.get(key, default)
-
-    def to_dict(self):
-        """Return a copy of the alarm settings."""
-        return dict(self._values)
 
     def trigger(self):
         """Print the configured values that apply when this alarm fires."""
@@ -231,9 +203,3 @@ class Alarm:
         for key, should_print in printable:
             if should_print and key in self._values:
                 print(f"{key}={self._values[key]}")
-
-    def __getitem__(self, key):
-        return self._values[key]
-
-    def __setitem__(self, key, value):
-        self.update(**{key: value})
