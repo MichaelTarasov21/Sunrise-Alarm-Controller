@@ -1,7 +1,9 @@
+import re
 from pathlib import Path
 from uuid import uuid4
 
 from services.alarm import Alarm, InvalidAlarmConfigError
+from services.scheduler import Scheduler
 
 
 ALARMS_DIR = "/etc/sunrise_alarm.d/alarms"
@@ -13,6 +15,7 @@ class Alarms:
     def __init__(self, alarms_dir=ALARMS_DIR):
         self._alarms_dir = Path(alarms_dir)
         self._alarms = {}
+        self._scheduler = Scheduler()
         self._ensure_directory()
         self._load()
 
@@ -33,7 +36,7 @@ class Alarms:
                 continue
 
             alarm_id = self._id_from_filename(path)
-            if alarm_id in alarms:
+            if alarm_id in alarms.keys():
                 raise ValueError(
                     f"Duplicate alarm ID {alarm_id!r} found in {path.name}"
                 )
@@ -47,6 +50,30 @@ class Alarms:
             alarms[alarm_id] = alarm
 
         self._alarms = alarms
+        for alarm in self._alarms.values():
+            self._schedule_alarm(alarm)
+
+    def _schedule_alarm(self, alarm):
+        if alarm.is_enabled():
+            for index, expression in enumerate(alarm.cron_schedule):
+                job_id = self._scheduler.add_alarm_job(alarm, expression, index)
+                alarm.add_scheduler_job_id(job_id)
+        else:
+            self._unschedule_alarm(alarm)
+
+    def _unschedule_alarm(self, alarm):
+        job_ids = alarm.get_scheduler_job_ids()
+        for job_id in job_ids:
+            self._scheduler.remove_scheduler_job_id(job_id)
+            alarm.clear_scheduler_job_id(job_id)
+
+    def start(self):
+        """Start the scheduler after alarms have been registered."""
+        self._scheduler.start()
+
+    def stop(self, wait=True):
+        """Stop the scheduler without removing alarms' recorded job IDs."""
+        self._scheduler.stop(wait=wait)
 
     @staticmethod
     def _parse_config(path):
@@ -78,6 +105,7 @@ class Alarms:
 
     def reload(self):
         """Reload alarms from disk and return them keyed by ID."""
+        self._scheduler.remove_all_jobs()
         self._load()
         return self._alarms
 
@@ -86,14 +114,34 @@ class Alarms:
         if not isinstance(values, dict):
             raise TypeError("values must be a dictionary of alarm settings")
 
-        alarm_name = values["name"]
+        alarm_name = re.sub(r'[\\/\0]+', "_", values["name"].strip()) or "Alarm"
         alarm_id = uuid4().hex
-        while alarm_id in self._alarms.keys():
-            alarm_id = uuid4().hex
         config_file = self._alarms_dir / f"{alarm_name} - {alarm_id}"
+        while alarm_id in self._alarms or config_file.exists():
+            alarm_id = uuid4().hex
+            config_file = self._alarms_dir / f"{alarm_name} - {alarm_id}"
 
         alarm = Alarm(values, config_file, alarm_id)
         self._alarms[alarm_id] = alarm
+        try:
+            self._schedule_alarm(alarm)
+        except Exception:
+            self._unschedule_alarm(alarm)
+            del self._alarms[alarm_id]
+            alarm.delete()
+            raise
+        return alarm
+
+    def update(self, alarm_id, **values):
+        """Update an alarm's settings and refresh its cron jobs."""
+        alarm = self._alarms[alarm_id]
+        alarm.update(**values)
+        self._unschedule_alarm(alarm)
+        try:
+            self._schedule_alarm(alarm)
+        except Exception:
+            self._unschedule_alarm(alarm)
+            raise
         return alarm
 
     def delete(self, alarm_id):
@@ -102,7 +150,12 @@ class Alarms:
         if alarm is None:
             return None
 
-        alarm.delete()
+        self._unschedule_alarm(alarm)
+        try:
+            alarm.delete()
+        except OSError:
+            self._schedule_alarm(alarm)
+            raise
         del self._alarms[alarm_id]
         return alarm
 

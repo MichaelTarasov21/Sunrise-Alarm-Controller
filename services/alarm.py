@@ -19,25 +19,13 @@ class Alarm:
         self._alarm_id = str(alarm_id)
         self._config_file = Path(config_file)
         self._values = dict(values)
-
-        if not self._config_file.exists():
-            safe_filename = (
-                f"{self._safe_name(values.get('Name'))} - {self._alarm_id}"
-            )
-            if self._config_file.name != safe_filename:
-                raise InvalidAlarmConfigError(
-                    "Alarm Name contains characters that are unsafe for a filename"
-                )
-            else:
-                self.save()
+        is_new_alarm = not self._config_file.exists()
 
         self.cron_schedule = []
         self._build_cron_schedule()
-
-    @staticmethod
-    def _safe_name(name):
-        name = str(name or "Alarm").strip()
-        return re.sub(r'[\\/\0]+', "_", name) or "Alarm"
+        self._scheduler_job_ids = set()
+        if is_new_alarm:
+            self.save()
 
     def _invalid(self, reason):
         source = self._config_file
@@ -137,14 +125,6 @@ class Alarm:
         """Write settings to the alarm's config file."""
         try:
             self._config_file.parent.mkdir(parents=True, exist_ok=True)
-            target = self._config_file.parent / (
-                f"{self._safe_name(self.get('Name'))} - {self._alarm_id}"
-            )
-            if target != self._config_file:
-                if target.exists():
-                    raise FileExistsError(f"Alarm config already exists: {target}")
-                self._config_file.rename(target)
-                self._config_file = target
             with self._config_file.open("w") as config:
                 for key, value in self._values.items():
                     config.write(f"{key}={value}\n")
@@ -166,6 +146,17 @@ class Alarm:
         """Return this alarm's unique identifier."""
         return self._alarm_id
 
+    def get_scheduler_job_ids(self):
+        """Return the APScheduler job IDs currently assigned to this alarm."""
+        return set(self._scheduler_job_ids)
+
+    def add_scheduler_job_id(self, job_id):
+        """Record a scheduler job associated with one of this alarm's crons."""
+        self._scheduler_job_ids.add(job_id)
+
+    def clear_scheduler_job_id(self, job_id):
+        self._scheduler_job_ids.discard(job_id)
+
     def update(self, **kwargs):
         """Update settings, rebuild the schedule, and save them."""
         previous_values = self._values.copy()
@@ -178,14 +169,20 @@ class Alarm:
             self._values = previous_values
             self.cron_schedule = previous_schedule
             raise
+
     def get(self, key, default=None):
         """Retrieve a setting."""
         return self._values.get(key, default)
 
+    def is_enabled(self):
+        """Return whether this alarm is enabled."""
+        value = self.get("enabled", "")
+        return value is True or str(value).strip().lower() == "true"
+
     def trigger(self):
         """Print the configured values that apply when this alarm fires."""
         def is_enabled(key):
-            value = self.get(key, "")
+            value = self.get(key.lower(), "")
             return value is True or str(value).strip().lower() == "true"
 
         audio_enabled = is_enabled("Audio")
@@ -200,6 +197,8 @@ class Alarm:
             ("Lights", True),
             ("Audio", True),
         )
+        values = self._values
         for key, should_print in printable:
-            if should_print and key in self._values:
-                print(f"{key}={self._values[key]}")
+            value = values.get(key.lower())
+            if should_print and value is not None:
+                print(f"{key}={value}")

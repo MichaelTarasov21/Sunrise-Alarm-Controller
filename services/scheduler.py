@@ -1,19 +1,14 @@
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 
 class Scheduler:
-    """Register enabled alarms as APScheduler cron jobs."""
+    """Add alarm cron schedules to APScheduler."""
 
-    def __init__(self, alarms):
-        self.alarms = alarms
+    def __init__(self):
         self._scheduler = BackgroundScheduler()
         self._started = False
-
-    @staticmethod
-    def _enabled(alarm):
-        value = alarm.get("Enabled", "")
-        return value is True or str(value).strip().lower() == "true"
 
     @staticmethod
     def _apscheduler_expression(expression):
@@ -25,8 +20,10 @@ class Scheduler:
         weekday = fields[4]
         if weekday != "*":
             # POSIX: Sunday=0, Monday=1 ... Saturday=6.
-            # APScheduler 3.x: Monday=0 ... Sunday=6.
-            fields[4] = ",".join(str((int(day) - 1) % 7) for day in weekday.split(","))
+            # APScheduler: Monday=0 ... Sunday=6.
+            fields[4] = ",".join(
+                str((int(day) - 1) % 7) for day in weekday.split(",")
+            )
         return " ".join(fields)
 
     def _trigger_alarm(self, alarm):
@@ -36,55 +33,49 @@ class Scheduler:
             import logging
 
             logging.getLogger(__name__).exception(
-                "Error triggering alarm %s", alarm.alarm_id
+                "Error triggering alarm %s", alarm.get_id()
             )
 
-    def sync_jobs(self):
-        """Add, update, or remove scheduler jobs to match the Alarms collection."""
-        desired = {}
-        for alarm in self.alarms:
-            if not self._enabled(alarm):
-                continue
-            for index, expression in enumerate(alarm.cron_schedule):
-                job_id = f"alarm-{alarm.alarm_id}-{index}"
-                translated = self._apscheduler_expression(expression)
-                desired[job_id] = (alarm, expression, CronTrigger.from_crontab(translated))
+    def add_alarm_job(self, alarm, expression, index):
+        """Add one alarm cron expression and return its APScheduler job ID."""
+        job_id = f"alarm-{alarm.get_id()}-{index}"
+        trigger = CronTrigger.from_crontab(
+            self._apscheduler_expression(expression)
+        )
+        job = self._scheduler.add_job(
+            self._trigger_alarm,
+            trigger=trigger,
+            args=[alarm],
+            id=job_id,
+            name=f"{alarm.get_id()}: {expression}",
+            misfire_grace_time=60,
+            coalesce=True,
+            max_instances=1,
+            replace_existing=True,
+        )
+        return job.id
 
-        existing = {job.id: job for job in self._scheduler.get_jobs()}
-        for job_id in existing.keys() - desired.keys():
+    def remove_scheduler_job_id(self, job_id):
+        """Remove a job by ID if it is still present."""
+        try:
             self._scheduler.remove_job(job_id)
+        except JobLookupError:
+            pass
 
-        for job_id, (alarm, expression, trigger) in desired.items():
-            job = existing.get(job_id)
-            job_name = f"{alarm.alarm_id}: {expression}"
-            if job is not None and job.name == job_name:
-                continue
-            if job is not None:
-                self._scheduler.remove_job(job_id)
-            self._scheduler.add_job(
-                self._trigger_alarm,
-                trigger=trigger,
-                args=[alarm],
-                id=job_id,
-                name=job_name,
-                misfire_grace_time=60,
-                coalesce=True,
-                max_instances=1,
-            )
+    def remove_all_jobs(self):
+        """Remove every job currently registered with APScheduler."""
+        self._scheduler.remove_all_jobs()
 
     def start(self):
-        """Register current alarms and start APScheduler in the background."""
+        """Start APScheduler; jobs are registered by the alarms collection."""
         if self._started:
             return
-        self.alarms.add_listener(self.sync_jobs)
         self._scheduler.start()
         self._started = True
-        self.sync_jobs()
 
     def stop(self, wait=True):
-        """Stop APScheduler and detach from alarm collection updates."""
+        """Stop APScheduler without removing its jobs from the alarms."""
         if not self._started:
             return
-        self.alarms.remove_listener(self.sync_jobs)
         self._scheduler.shutdown(wait=wait)
         self._started = False
